@@ -1,0 +1,26 @@
+{
+  "mcpServers": {
+    "dsh-minimal": {
+      "command": "node",
+      "args": [
+        "D:/develop/project/dsh-tools-mcp/dist/index.js",
+        "--mode",
+        "minimal",
+        "--cwd",
+        "D:/develop/project/dsh-tools-mcp"
+      ]
+    },
+    "dsh-standard": {
+      "command": "node",
+      "args": [
+        "D:/develop/project/dsh-tools-mcp/dist/index.js",
+        "--mode",
+        "standard",
+        "--cwd",
+        "D:/develop/project/dsh-tools-mcp",
+        "--proxy",
+        "http://127.0.0.1:7897"
+      ]
+    }
+  }
+}
