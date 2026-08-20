@@ -24,6 +24,23 @@ check('bash runs + state changes', r1.content[0].text.includes('bash-backend-ok'
 const r2 = await call('bash', { command: 'echo "DSH_X=$DSH_X"; pwd' })
 check('bash cwd+env persist', r2.content[0].text.includes('DSH_X=1') && r2.content[0].text.includes('/tmp'), JSON.stringify(r2.content))
 
+// Test pager environment
+const rPager = await call('bash', { command: 'echo "PAGER=$PAGER GIT_PAGER=$GIT_PAGER"' })
+check('pagers default to cat', rPager.content[0].text.includes('PAGER=cat GIT_PAGER=cat'), JSON.stringify(rPager.content))
+
+// Test multi-line heredoc
+const rMultiline = await call('bash', {
+  command: `cat << 'HEREDOC'
+line 1 with quotes "hello" and 'world'
+line 2 with $special
+HEREDOC`
+})
+check('multiline heredoc works', rMultiline.content[0].text.includes('line 1 with quotes') && rMultiline.content[0].text.includes('line 2 with $special'), JSON.stringify(rMultiline.content))
+
+// Test guardCommand blocking
+const rGuard = await call('bash', { command: 'rm -rf /' })
+check('guardCommand blocks rm -rf /', rGuard.isError === true || rGuard.content[0].text.includes('destructive command detected') || rGuard.content[0].text.includes('permission denied'), JSON.stringify(rGuard))
+
 const r3 = await call('bash', { command: 'exit 5' })
 check('bash exit resets', r3.content[0].text.includes('[shell exited: code 5]'), JSON.stringify(r3.content))
 

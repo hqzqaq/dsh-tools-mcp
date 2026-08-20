@@ -2,21 +2,27 @@
  * Persistent shell tool backend (`bash` on POSIX, `pwsh` on win32) — the two
  * model-facing shells of the minimal (极简) preset.
  *
- * The original `@deepseek-ai/dsh-tool-bash-persistent` drives a PTY-owned
- * terminal session; this standalone build drives a long-lived child shell
- * through stdio pipes. State (cwd, exported variables) persists across calls;
- * commands are serialized and delimited by random markers so completion and
- * exit codes are captured reliably. On timeout or shell exit the shell is
- * reset and the next call starts fresh — matching the original semantics.
+ * Enhanced with:
+ * 1. Pager env vars (PAGER/GIT_PAGER/MANPAGER) to prevent interactive hangs.
+ * 2. Temporary script file execution to faithfully preserve multi-line scripts.
+ * 3. Hard buffer limit (8MB) with scrollback truncation to guard against OOM.
+ * 4. Heuristic guard against destructive commands (e.g. rm -rf /, fork bombs).
  */
 
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { unlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { appendStatusMarker, maybeTruncate, trimTrailingNewline } from '../common/text.js'
 import type { RuntimeOptions } from '../common/runtime.js'
 
 const TIMEOUT_CODE = 'PERSISTENT_SHELL_TIMEOUT'
 const POLL_INTERVAL_MS = 20
+const HARD_LIMIT_CHARS = 8 * 1024 * 1024 // 8MB scrollback buffer guard
+
+const LOST_PREFIX_MESSAGE =
+  '<response clipped><NOTE>The beginning of this command output was dropped by the terminal scrollback limit. The following text is the earliest retained output.</NOTE>\n'
 
 const SHELL_RESET_MESSAGE =
   'The persistent shell was reset; the next shell call starts from the workspace with a fresh current directory and environment.'
@@ -26,38 +32,85 @@ export function resolveShellBackend(requested: RuntimeOptions['shell']): 'bash' 
   return process.platform === 'win32' ? 'pwsh' : 'bash'
 }
 
-function quoteForShell(value: string, backend: 'bash' | 'pwsh'): string {
-  if (backend === 'bash') {
-    // $'...' single-quote escaping, safe inside double quotes in printf arg.
-    return `$'${value
-      .replaceAll('\\', '\\\\')
-      .replaceAll("'", "\\'")
-      .replaceAll('\r', '\\r')
-      .replaceAll('\n', '\\n')}'`
-  }
-  // pwsh single-quoted string escaping ('' doubles a quote).
+function quoteForBash(value: string): string {
+  return `$'${value
+    .replaceAll('\\', '\\\\')
+    .replaceAll("'", "\\'")
+    .replaceAll('\r', '\\r')
+    .replaceAll('\n', '\\n')}'`
+}
+
+function quoteForPwsh(value: string): string {
   return `'${value.replaceAll("'", "''")}'`
 }
 
-function wrapCommand(command: string, backend: 'bash' | 'pwsh', start: string, end: string): string {
-  if (backend === 'bash') {
-    // Keep the wrapper on one physical line (mirrors the original; an
-    // interactive bash would print PS2 for embedded newlines).
-    return `printf '%s\\n' ${quoteForShell(start, 'bash')}; eval -- ${quoteForShell(command, 'bash')}; __dsh_status=$?; printf '%s%s\\n' ${quoteForShell(end, 'bash')} "$__dsh_status"`
+interface CommandMarkers {
+  start: string
+  end: string
+}
+
+function createMarkers(backend: 'bash' | 'pwsh'): CommandMarkers {
+  const nonce = randomUUID()
+  return {
+    start: `__DSH_PERSISTENT_${backend.toUpperCase()}_START_${nonce}__`,
+    end: `__DSH_PERSISTENT_${backend.toUpperCase()}_END_${nonce}:`,
   }
-  return [
-    `Write-Output ${quoteForShell(start, 'pwsh')}`,
-    `& { ${command.replace(/\r?\n/g, '\n')} }`,
-    `$__dsh_status = $LASTEXITCODE`,
-    `if ($null -eq $__dsh_status) { $__dsh_status = 0 }`,
-    `Write-Output (${quoteForShell(end, 'pwsh')} + "$__dsh_status")`,
-  ].join('\n')
+}
+
+async function writeCommandScript(
+  command: string,
+  backend: 'bash' | 'pwsh',
+  marker: CommandMarkers,
+): Promise<string> {
+  const ext = backend === 'bash' ? 'sh' : 'ps1'
+  const scriptPath = join(tmpdir(), `dsh-script-${randomUUID()}.${ext}`)
+  let scriptContent = ''
+  if (backend === 'bash') {
+    scriptContent = [
+      `printf '%s\\n' ${quoteForBash(marker.start)}`,
+      command,
+      '__dsh_status=$?',
+      `printf '%s%s\\n' ${quoteForBash(marker.end)} "$__dsh_status"`,
+      '',
+    ].join('\n')
+  } else {
+    scriptContent = [
+      `Write-Output ${quoteForPwsh(marker.start)}`,
+      '& {',
+      command.replace(/\r?\n/g, '\n'),
+      '}',
+      '$__dsh_status = $LASTEXITCODE',
+      'if ($null -eq $__dsh_status) { $__dsh_status = 0 }',
+      `Write-Output (${quoteForPwsh(marker.end)} + "$__dsh_status")`,
+      '',
+    ].join('\n')
+  }
+  await writeFile(scriptPath, scriptContent, 'utf8')
+  return scriptPath
+}
+
+/**
+ * Heuristic guard against obviously destructive commands.
+ */
+function guardCommand(command: string, workspaceRoot: string): void {
+  const dangerous = [
+    { pattern: /\brm\s+(-[a-zA-Z]+\s+)*\/(?:\s|;|&&|\|\||$)/, reason: 'rm -rf / or root directory deletion' },
+    { pattern: /\brm\s+(-[a-zA-Z]+\s+)*\/\*/, reason: 'rm -rf /* or recursive root contents deletion' },
+    { pattern: /\bmkfs(\.[a-zA-Z0-9_-]+)?\b/, reason: 'filesystem formatting' },
+    { pattern: /\bdd\s+.*\bof=\/dev\//, reason: 'direct raw write to device file' },
+    { pattern: /:\(\)\s*\{\s*:\|:&\s*\};:/, reason: 'fork bomb' },
+  ]
+  const hit = dangerous.find(({ pattern }) => pattern.test(command))
+  if (hit !== undefined) {
+    throw new Error(`permission denied: destructive command detected (${hit.reason}). Workspace: \`${workspaceRoot}\`.`)
+  }
 }
 
 export class PersistentShell {
   private backend: 'bash' | 'pwsh'
   private child: ChildProcess | null = null
   private buffer = ''
+  private bufferClipped = false
   private pending: { resolve: (v: string) => void; reject: (e: Error) => void; signal: AbortSignal } | null = null
   private exited: boolean = false
   private lastError: string | null = null
@@ -76,6 +129,7 @@ export class PersistentShell {
   private spawnShell(): void {
     if (this.child !== null && this.child.exitCode === null) return
     this.buffer = ''
+    this.bufferClipped = false
     this.exited = false
     this.lastError = null
 
@@ -89,7 +143,13 @@ export class PersistentShell {
 
     const child = spawn(file, args, {
       cwd: this.options.root,
-      env: process.env,
+      env: {
+        ...process.env,
+        // Disable interactive pagers (e.g. less in git diff/log) to prevent hangs
+        PAGER: 'cat',
+        GIT_PAGER: 'cat',
+        MANPAGER: 'cat',
+      },
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     })
@@ -107,9 +167,8 @@ export class PersistentShell {
 
     child.stdout?.on('data', (chunk: string) => this.onData(chunk))
     child.stderr?.on('data', (chunk: string) => {
-      // A terminal merges stderr into the visible stream; do the same.
-      if (this.pending !== null) this.onData(chunk)
-      else this.buffer += chunk
+      // Terminal merges stderr into visible output
+      this.onData(chunk)
     })
     child.on('error', (err: Error) => {
       this.lastError = err.message
@@ -120,13 +179,14 @@ export class PersistentShell {
 
   private onData(chunk: string): void {
     this.buffer += chunk
-    if (this.pending !== null && this.pending.signal.aborted) return
+    // Hard buffer ceiling to avoid out-of-memory on massive stdout streams
+    if (this.buffer.length > HARD_LIMIT_CHARS) {
+      this.buffer = this.buffer.slice(this.buffer.length - HARD_LIMIT_CHARS)
+      this.bufferClipped = true
+    }
   }
 
   private onShellExit(): void {
-    // Mark the shell as exited and leave any in-flight command to resolve
-    // gracefully in waitForMarker with the captured output — matching the
-    // original dsh behavior for `exit` / shell death mid-command.
     this.exited = true
   }
 
@@ -142,6 +202,7 @@ export class PersistentShell {
 
   private async execNow(command: string, upstream?: AbortSignal): Promise<string> {
     if (command.trim().length === 0) throw new Error('command must be a non-empty string')
+    guardCommand(command, this.options.root)
 
     const controller = new AbortController()
     const onAbort = (): void => controller.abort(new Error('command aborted'))
@@ -151,24 +212,32 @@ export class PersistentShell {
       controller.abort(new Error(TIMEOUT_CODE))
     }, this.options.shellTimeoutMs)
 
+    let scriptPath: string | undefined
     try {
       this.spawnShell()
-      const start = `__DSH_PERSISTENT_${this.backend.toUpperCase()}_START_${randomUUID()}__`
-      const end = `__DSH_PERSISTENT_${this.backend.toUpperCase()}_END_${randomUUID()}:`
-      const wrapped = wrapCommand(command, this.backend, start, end)
+      const marker = createMarkers(this.backend)
+      scriptPath = await writeCommandScript(command, this.backend, marker)
       this.buffer = ''
+      this.bufferClipped = false
       this.exited = false
+
+      const invocation = this.backend === 'bash'
+        ? `source ${quoteForBash(scriptPath)}\n`
+        : `. ${quoteForPwsh(scriptPath)}\n`
 
       const result = await new Promise<string>((resolve, reject) => {
         this.pending = { resolve, reject, signal: controller.signal }
-        this.child!.stdin?.write(wrapped + '\n')
-        void this.waitForMarker(start, end, resolve, reject, controller.signal)
+        this.child!.stdin?.write(invocation)
+        void this.waitForMarker(marker.start, marker.end, resolve, reject, controller.signal)
       })
       return result
     } finally {
       clearTimeout(timeout)
       upstream?.removeEventListener('abort', onAbort)
       if (this.pending !== null) this.pending = null
+      if (scriptPath !== undefined) {
+        unlink(scriptPath).catch(() => undefined)
+      }
     }
   }
 
@@ -180,7 +249,7 @@ export class PersistentShell {
     signal: AbortSignal,
   ): Promise<void> {
     while (true) {
-      if (this.pending === null) return // shell exited; the exit handler rejects
+      if (this.pending === null) return
       if (signal.aborted) {
         const timedOut = signal.reason !== undefined && String(signal.reason).includes(TIMEOUT_CODE)
         const snapshot = this.buffer
@@ -198,18 +267,20 @@ export class PersistentShell {
         if (statusMatch !== null) {
           const status = Number(statusMatch[1])
           const startIdx = this.buffer.lastIndexOf(start, idx)
+          const incomplete = startIdx < 0 || this.bufferClipped
           const body = startIdx < 0
             ? trimTrailingNewline(this.buffer.slice(0, idx))
-            : trimTrailingNewline(this.buffer.slice(startIdx + start.length, idx))
-          const rendered = maybeTruncate(body, this.options.maxOutputChars)
+            : trimTrailingNewline(this.buffer.slice(startIdx + start.length, idx).replace(/^\r?\n/, ''))
+          let rendered = maybeTruncate(body, this.options.maxOutputChars)
+          if (incomplete && body.length > 0) {
+            rendered = LOST_PREFIX_MESSAGE + rendered
+          }
           const marker = status !== 0 ? `[exit code: ${status}]` : undefined
           resolve(appendStatusMarker(rendered, marker))
           return
         }
       }
       if (this.exited) {
-        // Shell died mid-command (e.g. `exit`); report whatever was captured,
-        // stripping any echoed start marker like the original partialOutput.
         let body = this.buffer
         const startIdx = body.lastIndexOf(start)
         if (startIdx >= 0) body = body.slice(startIdx + start.length).replace(/^\r?\n/, '')
